@@ -20,8 +20,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use oxideav_core::{Error, Muxer, NullCodecResolver, Packet, ReadSeek, WriteSeek};
+use oxideav_core::{Error, Muxer, NullCodecResolver, ReadSeek, WriteSeek};
+use oxideav_ogg::codec_id::{detect, header_packet_count_from_first};
 use oxideav_ogg::mux::OggMuxer;
+use oxideav_ogg::page::Page;
 
 fn have(cmd: &str, probe_arg: &str) -> bool {
     Command::new(cmd)
@@ -90,19 +92,13 @@ fn remux(source: &Path, configure: impl Fn(&mut OggMuxer)) -> Vec<u8> {
     let mut mux = oxideav_ogg::mux::open_concrete(out, &streams).expect("mux open");
     configure(&mut mux);
     mux.write_header().unwrap();
-    let mut packets = 0;
     loop {
         match demux.next_packet() {
-            Ok(p) => {
-                let p: Packet = p;
-                mux.write_packet(&p).unwrap();
-                packets += 1;
-            }
+            Ok(p) => mux.write_packet(&p).unwrap(),
             Err(Error::Eof) => break,
             Err(e) => panic!("demux: {e}"),
         }
     }
-    assert!(packets > 100, "{packets} packets");
     mux.write_trailer().unwrap();
     drop(mux);
     std::fs::read(&dest).unwrap()
@@ -241,7 +237,22 @@ fn remux_and_judge(kind: &str, encoders: &[&[&str]]) {
         }
         out
     };
-    let original = packets(std::fs::read(&source).unwrap());
+    // Count actual packet terminators in the source. A fixed threshold
+    // excludes valid encoder choices, e.g. 77 FLAC blocks for 7.3 seconds.
+    let bytes = std::fs::read(&source).unwrap();
+    let mut input = bytes.as_slice();
+    let mut completed = 0;
+    let mut headers = 0;
+    while !input.is_empty() {
+        let (page, len) = Page::parse(input).unwrap();
+        if page.is_first() {
+            headers = header_packet_count_from_first(&detect(&page.data), &page.data);
+        }
+        completed += page.lacing.iter().filter(|&&n| n < 255).count();
+        input = &input[len..];
+    }
+    let original = packets(bytes);
+    assert_eq!(original.len() + headers, completed, "{kind} packet count");
     assert_eq!(packets(kept), original);
     assert_eq!(packets(merged), original);
     assert_eq!(packets(short), original);
