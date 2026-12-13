@@ -16,7 +16,7 @@
 //! byte-shifts ahead of it, so its contribution is the single-byte table
 //! advanced through `k` zero bytes; sixteen such tables (`RANKS[0]` …
 //! `RANKS[15]`, each derived from the generator polynomial at compile
-//! time by the recurrence in [`build_slice_table`]) turn the block into
+//! time by the recurrence in `build_slice_table`) turn the block into
 //! sixteen independent lookups XORed together. The lookups do not depend
 //! on one another, so the processor overlaps them; the serial dependency
 //! is one XOR tree per sixteen bytes instead of one table step per byte.
