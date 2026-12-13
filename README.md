@@ -321,15 +321,8 @@ demuxes exactly like a file (`tests/live_source.rs`).
   identification header is malformed, or whose codec is unknown, is
   still listed (bare parameters, `MediaType::Unknown`) and never fails
   the container, so the other streams stay readable.
-- **Timestamps**: the last packet finishing on a page carries the
-  page's granule position as its `pts`; `-1` pages contribute none.
-  The final page's granule is delivered untouched, which is what
-  Vorbis and Opus decoders use for end trimming, and the Opus pre-skip
-  is exposed through `opus_pre_skip()`. Per-packet positions *inside*
-  a page (and with them the start offset of a stream whose first page
-  granule is not the sum of its packet durations) need each packet's
-  duration, which only the codec knows; the container leaves those
-  `pts` values `None`.
+- **Audio timestamps** come from the last packet ending on each page.
+  See [per-packet timing](#per-packet-timing--flags) for Opus end trimming.
 
 #### Preroll-aware seek
 
@@ -386,6 +379,13 @@ needs intermediate timestamps derives them from codec-level knowledge, e.g.
 Opus TOC parsing). The final packet on each page is also flagged
 `PacketFlags::unit_boundary` so a re-muxer can recreate similar page
 boundaries.
+
+For **Opus**, the demuxer compares the final page's granule delta with
+the packet durations in the Opus TOCs (RFC 7845 §4.4). A shortened
+packet gets a `duration` in 48 kHz samples, including any pre-skip.
+The raw page-end `pts` and `unit_boundary` flag stay intact for remuxing.
+Fresh Opus encoder packets leave `unit_boundary` clear and supply a
+start `pts` and `duration`. The muxer adds them to get the end granule.
 
 `PacketFlags::keyframe` follows the granuleshift packing the Skeleton 4.0
 `fisbone\0` declares (`docs/container/ogg/ogg-skeleton-4.0.md`: the

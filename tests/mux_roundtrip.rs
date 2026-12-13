@@ -169,6 +169,61 @@ fn mux_then_demux_vorbis_restores_metadata() {
 }
 
 #[test]
+fn opus_encoder_packet_ends_survive_demux_and_remux() {
+    let mut head = opus_head_packet(2, 48_000);
+    head[10..12].copy_from_slice(&120u16.to_le_bytes());
+    let tb = TimeBase::new(1, 48_000);
+    let stream = single_stream(0, "opus", head, tb);
+    for source_len in [1i64, 840, 960, 48_000, 48_317, 48_840] {
+        let end = 120 + source_len;
+        let mut bytes = mux_to_bytes(vec![stream.clone()], |mux| {
+            for start in (0..end).step_by(960) {
+                // One 20 ms CELT frame. Like the encoder, supply start
+                // timestamps and shorten only the final duration.
+                let packet = Packet::new(0, tb, vec![0xfc])
+                    .with_pts(start)
+                    .with_duration((end - start).min(960));
+                mux.write_packet(&packet).unwrap();
+            }
+        });
+        let mut original = Vec::new();
+        for pass in 0..2 {
+            let mut demux = oxideav_ogg::demux::open(
+                Box::new(Cursor::new(bytes)),
+                &oxideav_core::NullCodecResolver,
+            )
+            .unwrap();
+            let packets: Vec<_> = (0..end)
+                .step_by(960)
+                .map(|_| demux.next_packet().unwrap())
+                .collect();
+            assert!(matches!(demux.next_packet(), Err(oxideav_core::Error::Eof)));
+            let final_packet = packets.last().unwrap();
+            assert!(final_packet.flags.unit_boundary);
+            assert_eq!(final_packet.pts, Some(end), "pass {pass}, {source_len}");
+            assert_eq!(final_packet.duration.unwrap_or(960), (end - 1) % 960 + 1);
+            if end > 48_000 {
+                // The default one-second target closes a page even though
+                // none of the fresh packets had a boundary flag.
+                assert_eq!(packets[49].pts, Some(48_000));
+                assert_eq!(packets[49].duration, None);
+            }
+            let timing: Vec<_> = packets.iter().map(|p| (p.pts, p.duration)).collect();
+            if pass == 1 {
+                assert_eq!(timing, original);
+                break;
+            }
+            original = timing;
+            bytes = mux_to_bytes(demux.streams().to_vec(), |mux| {
+                for packet in &packets {
+                    mux.write_packet(packet).unwrap();
+                }
+            });
+        }
+    }
+}
+
+#[test]
 fn mux_multi_stream_bos_pages_come_first() {
     // Stream 0: Vorbis at 48 kHz.
     let id = vorbis_id_packet(2, 48_000);

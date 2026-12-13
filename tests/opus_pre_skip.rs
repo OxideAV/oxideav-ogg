@@ -89,6 +89,42 @@ fn build_opus(serial: u32, pre_skip: u16, data_pages: i64, channels: u8) -> Vec<
 // ───────────────────────────── tests ─────────────────────────────────
 
 #[test]
+fn end_trim_uses_the_previous_page_even_with_a_nonzero_origin() {
+    let serial = 0x0DDF_ACE6;
+    let mut blob = build_opus(serial, 312, 0, 2);
+    // Start a cropped stream at 4000 and finish one 20 ms packet.
+    blob.extend(build_page(0, 4960, serial, 2, &[0xfc]));
+    // SILK 60 ms, two 10 ms Hybrid frames, and three 2.5 ms CELT
+    // frames complete on the EOS page. Keep 173 samples of the last.
+    let end = 4960 + 2880 + 960 + 173;
+    blob.extend(
+        Page {
+            flags: flags::LAST_PAGE,
+            granule_position: end,
+            serial,
+            seq_no: 3,
+            lacing: vec![1, 1, 2],
+            data: vec![3 << 3, (12 << 3) | 1, (16 << 3) | 3, 3],
+        }
+        .to_bytes(),
+    );
+    let mut demux =
+        oxideav_ogg::demux::open(Box::new(Cursor::new(blob)), &NullCodecResolver).unwrap();
+    let first = demux.next_packet().unwrap();
+    assert_eq!(first.pts, Some(4960));
+    assert_eq!(first.duration, None);
+    for _ in 0..2 {
+        let packet = demux.next_packet().unwrap();
+        assert_eq!(packet.pts, None);
+        assert_eq!(packet.duration, None);
+    }
+    let last = demux.next_packet().unwrap();
+    assert_eq!(last.pts, Some(end));
+    assert_eq!(last.duration, Some(173));
+    assert!(last.flags.unit_boundary);
+}
+
+#[test]
 fn duration_subtracts_pre_skip() {
     // 50 data pages × 960 samples = 48000 samples of real audio = 1.000 s.
     // The on-wire final granule is `pre_skip + 48000`; a naive reading

@@ -473,6 +473,8 @@ struct LogicalStream {
     /// Header packets accumulated so far — used to populate codec-specific
     /// extradata on the stream's `CodecParameters` once they're all in.
     header_packets: Vec<Vec<u8>>,
+    /// Last granule of a page with complete data packets. On the first
+    /// audio page Opus end trimming starts at zero (RFC 7845 §4.4).
     granule_seen: i64,
     /// Chained-link index this stream belongs to. RFC 3533 §4: chained Ogg
     /// is the concatenation of independent logical bitstreams; the first
@@ -3592,6 +3594,12 @@ impl OggDemuxer {
         // `theora_next_frame` counter carried from the previous anchor.
         let header_take = stream.headers_remaining.min(completed.len());
         let data_count = (completed.len() - header_take) as i64;
+        // RFC 7845 §4.4: the EOS granule delta is the number of decoded
+        // samples to retain across this page, before applying pre-skip.
+        let mut opus_remaining = (page.is_last()
+            && self.opus_pre_skip.contains_key(&page.serial)
+            && page.granule_position >= stream.granule_seen)
+            .then(|| page.granule_position - stream.granule_seen);
         let mut theora_frame: Option<i64> = None;
         let mut theora_page_kf: Option<i64> = None;
         if let Some(g) = theora_gran
@@ -3676,6 +3684,19 @@ impl OggDemuxer {
                 (pts, keyframe)
             };
             let mut pkt = Packet::new(stream_idx, time_base, data);
+            if let Some(remaining) = &mut opus_remaining {
+                if let Some(decoded) = opus_packet_samples(&pkt.data) {
+                    let keep = decoded.min(*remaining);
+                    if keep < decoded {
+                        pkt.duration = Some(keep);
+                    }
+                    *remaining -= keep;
+                } else {
+                    // Without a usable TOC the remaining packet boundaries
+                    // in this page are unknown. Preserve the raw granule.
+                    opus_remaining = None;
+                }
+            }
             pkt.pts = pts;
             pkt.dts = pts;
             pkt.flags.keyframe = keyframe;
@@ -3683,9 +3704,7 @@ impl OggDemuxer {
             self.out_queue.push_back(pkt);
         }
 
-        // Track the most recently observed granule for debugging/analysis. Not
-        // used to assign per-packet pts any more.
-        if page.granule_position >= 0 {
+        if data_count > 0 && page.granule_position >= 0 {
             stream.granule_seen = page.granule_position;
         }
         // Record this page's sequence number so the next page on this stream
@@ -4444,6 +4463,26 @@ fn parse_vorbis_id(p: &mut CodecParameters, packet: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Decoded samples per channel at 48 kHz from the Opus TOC (RFC 6716
+/// §3.1 Table 2 and §3.2.5). For multistream, the first stream suffices
+/// because all streams in an Ogg packet have the same duration.
+fn opus_packet_samples(packet: &[u8]) -> Option<i64> {
+    let toc = *packet.first()?;
+    let config = toc >> 3;
+    let samples = match config {
+        0..=11 => [480, 960, 1920, 2880][(config & 3) as usize],
+        12..=15 => 480 << (config & 1),
+        _ => 120 << (config & 3),
+    };
+    let frames = match toc & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => i64::from(packet.get(1)? & 0x3f),
+    };
+    let total = frames * samples;
+    (1..=5760).contains(&total).then_some(total)
+}
+
 /// Read the Opus **pre-skip** from an `OpusHead` identification packet.
 ///
 /// `docs/audio/opus/rfc7845-ogg-opus.txt` §5.1 field 4: the pre-skip is a
@@ -4638,7 +4677,16 @@ fn record_damage(
 
 #[cfg(test)]
 mod granule_tests {
-    use super::{granule_is_keyframe, theora_frame_no};
+    use super::{granule_is_keyframe, opus_packet_samples, theora_frame_no};
+
+    #[test]
+    fn opus_duration_rejects_missing_or_impossible_toc_counts() {
+        for packet in [&[][..], &[3], &[3, 0], &[3, 13], &[0xfb, 7]] {
+            assert_eq!(opus_packet_samples(packet), None);
+        }
+        assert_eq!(opus_packet_samples(&[3, 0x80 | 12]), Some(5760));
+        assert_eq!(opus_packet_samples(&[0xfa, 0]), Some(1920));
+    }
 
     #[test]
     fn shift_zero_is_always_keyframe() {

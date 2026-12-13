@@ -416,6 +416,7 @@ fn build_link_writers(
                 last_granule: 0,
                 running_granule: None,
                 time_base: s.time_base,
+                opus: s.params.codec_id.as_str() == "opus",
                 theora,
             },
         );
@@ -685,12 +686,13 @@ struct StreamWriter {
     /// and the eos flag set").
     last_granule: i64,
     /// End position (granule) of the packet most recently appended, when
-    /// it is known: taken from the packet's `pts`, or from the previous
-    /// packet's position plus this packet's `duration`.
+    /// it is known.
     running_granule: Option<i64>,
     /// The stream's declared time base — converts a granule into the
     /// release-order presentation time for non-Theora streams.
     time_base: oxideav_core::TimeBase,
+    /// The Opus encoder supplies packet starts and durations in 48 kHz ticks.
+    opus: bool,
     /// Theora granule-position packer, present when the stream's
     /// extradata carried a parseable identification header. Turns
     /// per-packet `(frame index, keyframe flag)` into the split
@@ -1407,14 +1409,8 @@ impl Muxer for OggMuxer {
         }
 
         let writer = self.writer_for(stream_index)?;
-        // Audio/video packet. The page's granule_position is set from the
-        // most recent pts seen on this page (this packet's pts wins if
-        // present; otherwise the buffered value carries through). A new
-        // page is flushed when the source signaled a page boundary via
-        // `unit_boundary`. This separates *pts-per-packet* (decoders care)
-        // from *page boundaries* (Ogg cares).
-        //
-        // Theora is the exception to granule = pts: its mapping packs
+        // The page granule describes the last packet ending on it.
+        // Theora's mapping packs
         // `(keyframe << KFGSHIFT) | frames-since-keyframe` into the
         // granule (`docs/video/theora/Theora.pdf` §A.2.3), so the muxer
         // tracks the frame counter (each packet is exactly one frame;
@@ -1433,8 +1429,17 @@ impl Muxer for OggMuxer {
             writer.running_granule = Some(granule);
             Some(frame)
         } else if let Some(pts) = packet.pts {
-            writer.buffered.granule_position = pts;
-            writer.running_granule = Some(pts);
+            // RFC 7845 §4 counts through the *end* of each Opus packet.
+            // Fresh packets have start PTS and a possibly shortened
+            // duration. A remuxed Ogg page boundary already carries its
+            // raw end granule in PTS, even when the decoder needs a trim.
+            let granule = if writer.opus && !packet.flags.unit_boundary {
+                pts.saturating_add(packet.duration.unwrap_or(0))
+            } else {
+                pts
+            };
+            writer.buffered.granule_position = granule;
+            writer.running_granule = Some(granule);
             Some(pts)
         } else if let (Some(prev), Some(duration)) = (writer.running_granule, packet.duration) {
             // No end position of its own, but a duration to add to the

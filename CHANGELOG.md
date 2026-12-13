@@ -82,6 +82,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DisplayCoord` stay exhaustive.
 - edition 2024, MSRV 1.95
 
+### Fixed
+
+- Ogg Opus muxing now uses the end of each encoded packet and preserves
+  page granules on remux. Demuxing signals end trimming to the decoder
+  through shortened packet durations.
+
 ## [0.1.9](https://github.com/OxideAV/oxideav-ogg/compare/v0.1.8...v0.1.9) - 2026-10-04
 
 ### Other
