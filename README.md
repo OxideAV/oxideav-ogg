@@ -21,7 +21,7 @@ Ogg stores the granule of the last packet completed on each page. When you need 
 
 ```toml
 [dependencies]
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 oxideav-ogg = "0.1.9"
 ```
 
